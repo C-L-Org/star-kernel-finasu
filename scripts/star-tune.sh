@@ -2,6 +2,11 @@
 # star-tune.sh - star(小米 11 Ultra) 构建时应用到内核树的 SUSFS/exec 修补 + 内核配置调优
 # 用法: bash scripts/star-tune.sh <kernel_dir> [verify]
 #
+# A/B 开关（环境变量，默认都开）：
+#   STAR_SUSFS_PATCHES=false  -> 不应用 star-patches（排除 v02/v03/v04 的影响）
+#   STAR_MGLRU=false          -> 不改 star_defconfig 的 MGLRU 配置（保持内核树原样，
+#                                即 CONFIG_LRU_GEN=y 但不设 LRU_GEN_ENABLED）
+#
 # 来源: 姊妹仓 venus-kernel-finaisu scripts/venus-tune.sh
 #   venus 里的 v01-ucsi-glink(ucsi_glink PMIC GLINK 状态机保护 + 小米私有
 #   PR/DR 角色互换) 是 venus 充电/USB-C 路径的移植, 与 star 的充电 IC
@@ -16,9 +21,20 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PATCH_DIR="$SCRIPT_DIR/star-patches"
 KERNEL_DIR="${1:?usage: star-tune.sh <kernel_dir> [verify]}"
 MODE="${2:-apply}"
+WANT_PATCHES="${STAR_SUSFS_PATCHES:-true}"
+WANT_MGLRU="${STAR_MGLRU:-true}"
 PATCHES="v02-susfs-proc-ppos.patch v03-exec-fd-leak.patch v04-sus-path-no-tif.patch"
 is_applied() { git -C "$KERNEL_DIR" apply --check --reverse "$PATCH_DIR/$1" >/dev/null 2>&1; }
 FAIL=0
+
+if [ "$WANT_PATCHES" = "false" ] || [ "$WANT_PATCHES" = "0" ]; then
+    echo "star-tune: STAR_SUSFS_PATCHES=$WANT_PATCHES -> skip star-patches (A/B build)"
+    if [ "$MODE" = "verify" ]; then
+        for p in $PATCHES; do
+            if is_applied "$p"; then echo "::error::$p is applied but star_patches=false (unexpected)"; FAIL=1; fi
+        done
+    fi
+else
 for p in $PATCHES; do
     if [ "$MODE" = "verify" ]; then
         if is_applied "$p"; then echo "star gate: $p applied - OK"; else echo "::error::$p NOT applied"; FAIL=1; fi
@@ -29,6 +45,7 @@ for p in $PATCHES; do
         git -C "$KERNEL_DIR" apply "$PATCH_DIR/$p" && echo "star: applied $p" || FAIL=1
     else echo "::error::$p does not apply (kernel tree drift?)"; FAIL=1; fi
 done
+fi
 
 # ---- 内核配置层调优(B 档, 最保守口径) ----
 # 内核树 CONFIG_LRU_GEN=y 但 LRU_GEN_ENABLED 未开 => MGLRU 实际没有生效，
@@ -40,7 +57,17 @@ done
 #   前者是"分配即清零"的信息泄漏硬化，后者是链表完整性调试检查；关掉属于性能换安全，
 #   且本仓库没有实机对比数据支撑收益，等单独评估后再决定，verify 里只打印当前状态。
 DEFCONFIG="$KERNEL_DIR/arch/arm64/configs/star_defconfig"
-if [ -f "$DEFCONFIG" ]; then
+if [ "$WANT_MGLRU" = "false" ] || [ "$WANT_MGLRU" = "0" ]; then
+    echo "star-tune: STAR_MGLRU=$WANT_MGLRU -> 保持内核树原样（MGLRU 不启用，A/B build）"
+    if [ "$MODE" = "verify" ]; then
+        if grep -qx 'CONFIG_LRU_GEN_ENABLED=y' "$DEFCONFIG"; then
+            echo "::error::CONFIG_LRU_GEN_ENABLED=y present but mglru=false (unexpected)"
+            FAIL=1
+        else
+            echo "star-tune config gate: MGLRU disabled as requested - OK"
+        fi
+    fi
+elif [ -f "$DEFCONFIG" ]; then
     if [ "$MODE" = "verify" ]; then
         grep -qx 'CONFIG_LRU_GEN_ENABLED=y' "$DEFCONFIG" \
             || { echo "::error::CONFIG_LRU_GEN_ENABLED=y missing in star_defconfig (MGLRU 未生效)"; FAIL=1; }

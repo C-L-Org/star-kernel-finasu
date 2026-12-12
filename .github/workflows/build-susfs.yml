@@ -30,6 +30,25 @@ on:
         required: false
         default: true
         type: boolean
+      lockup_diag:
+        description: 'Diagnostic: enable LOCKUP_DETECTOR / SOFTLOCKUP_DETECTOR / DETECT_HUNG_TASK(120s) / WQ_WATCHDOG so a hang dumps stacks'
+        required: false
+        default: false
+        type: boolean
+      mglru:
+        description: 'Enable MGLRU (CONFIG_LRU_GEN_ENABLED=y in star_defconfig); false = A/B build without MGLRU'
+        required: false
+        default: true
+        type: boolean
+      star_patches:
+        description: 'Apply scripts/star-patches (v02/v03/v04 SUSFS/exec fixes); false = A/B build without them'
+        required: false
+        default: true
+        type: boolean
+      variant:
+        description: '可选标签，附加到包名与 release 说明（如 diag / no-mglru / no-starpatches）'
+        required: false
+        default: ''
 
       kernel_release:
         description: '覆盖内核 release（如 5.4.210-qgki-g71d7658432ee），留空=默认 5.4.302-Neko-CL-<日期>-<随机>'
@@ -72,7 +91,11 @@ jobs:
 
       # star 侧只带设备无关的 SUSFS/exec 修补（v01 ucsi_glink 是 venus 充电路径，
       # 不适用于 star）+ MGLRU 配置（改 star_defconfig）。
+      # 两个 A/B 开关：STAR_MGLRU / STAR_SUSFS_PATCHES（false = 跳过对应项）。
       - name: "star tune (susfs/exec patches + MGLRU in star_defconfig)"
+        env:
+          STAR_MGLRU: ${{ inputs.mglru }}
+          STAR_SUSFS_PATCHES: ${{ inputs.star_patches }}
         run: |
           bash ci/scripts/star-tune.sh "$PWD/kernel"
 
@@ -202,7 +225,7 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}
+          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}-${{ inputs.mglru }}-${{ inputs.star_patches }}
           max-size: 2G
 
       # 快速语法门：只编 KSU 子系统，~3-5 分钟暴露编译错误，全量构建前的闸门。
@@ -233,6 +256,14 @@ jobs:
               --enable KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
               --enable KSU_SUSFS_OPEN_REDIRECT --enable KSU_SUSFS_SUS_MAP \
               --enable KSU_DYNAMIC_MANAGER
+          fi
+          # ---- 诊断：卡死/长时间阻塞检测（lockup_diag=true 时开启）----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              --enable LOCKUP_DETECTOR --enable SOFTLOCKUP_DETECTOR \
+              --enable DETECT_HUNG_TASK --enable WQ_WATCHDOG --enable DEBUG_FS
+            ./scripts/config --file out/.config --set-val DEFAULT_HUNG_TASK_TIMEOUT 120
+            echo "lockup diag: LOCKUP/SOFTLOCKUP + DETECT_HUNG_TASK(120s) + WQ_WATCHDOG enabled"
           fi
           # ---- 功耗调优：默认 governor = schedutil ----
           bash ../ci/scripts/power-tune.sh "$PWD"
@@ -363,6 +394,14 @@ jobs:
           ./scripts/config --file out/.config --set-str LOCALVERSION ""
           ./scripts/config --file out/.config --disable LOCALVERSION_AUTO
 
+          # ---- 诊断：卡死/长时间阻塞检测（lockup_diag=true 时开启）----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              --enable LOCKUP_DETECTOR --enable SOFTLOCKUP_DETECTOR \
+              --enable DETECT_HUNG_TASK --enable WQ_WATCHDOG --enable DEBUG_FS
+            ./scripts/config --file out/.config --set-val DEFAULT_HUNG_TASK_TIMEOUT 120
+            echo "lockup diag: LOCKUP/SOFTLOCKUP + DETECT_HUNG_TASK(120s) + WQ_WATCHDOG enabled"
+          fi
           # ---- 功耗调优：默认 governor = schedutil ----
           bash ../ci/scripts/power-tune.sh "$PWD"
           make -j$(nproc) O=out olddefconfig
@@ -370,7 +409,7 @@ jobs:
           # preinit 是否参与编译由 workflow 输入决定：
           # - disable_preinit=false：preinit 完整生效（编译 + 运行时启用）
           # - disable_preinit=true ：preinit 仍编译（符号必须存在），但 preinit.c 里的
-          #   运行时开关默认改为 false，init 不会被换名执行 runner（用于二分定位）
+          #   运行时开关默认改为 false，init 不会被换名执行 runner（用于二分定位）。
           # Inline 后端的 fs/exec.c 无条件直调 ksu_setup_preinit_file /
           # ksu_preinit_handle_post_execveat；缺 out/usr/include 时 preinit.o 不编译，
           # 这两个符号就不存在 -> ld.lld undefined symbol（run46 即此失败）。
@@ -426,6 +465,18 @@ jobs:
             exit 1
           fi
           echo "KSU/SUSFS config gate: PASS"
+          # ---- 诊断门禁：确认卡死检测真的编进去了 ----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            DIAGBAR=0
+            for sym in CONFIG_LOCKUP_DETECTOR CONFIG_SOFTLOCKUP_DETECTOR CONFIG_DETECT_HUNG_TASK CONFIG_WQ_WATCHDOG; do
+              if ! grep -qx "$sym=y" out/.config; then
+                echo "::error::$sym=y missing (lockup diag not effective)"
+                DIAGBAR=1
+              fi
+            done
+            if [ "$DIAGBAR" -ne 0 ]; then exit 1; fi
+            echo "lockup diag config gate: PASS"
+          fi
           # 官网口径：以编译器真正读取的 out/include/config/auto.conf 为准，
           # 而不是只看 out/.config（olddefconfig 之后再解析可能产生差异）。
           if [ -f out/include/config/auto.conf ]; then
@@ -525,6 +576,8 @@ jobs:
           CLANG_STR=$(clang --version | head -1 | cut -c1-48)
           if [ "${{ inputs.disable_susfs || 'false' }}" = "true" ]; then SUSFS_STATE=disabled; else SUSFS_STATE=enabled; fi
           if [ "$EMBED_KSUD" = "true" ]; then KSUD_STATE=embedded; else KSUD_STATE="not_embedded (stale removed)"; fi
+          VARIANT_LABEL="${{ inputs.variant }}"
+          if [ -z "$VARIANT_LABEL" ]; then VARIANT_LABEL="default"; fi
           # 不加引号的 heredoc：让 $NEKO_VER / $BUILD_STAMP 等在 CI 侧就展开
           cat >> anykernel.sh <<AK3EOF
 
@@ -532,6 +585,7 @@ jobs:
           ui_print "  star (Xiaomi 11 Ultra) FinaSU kernel";
           ui_print "  kernel : 5.4.302-$NEKO_VER";
           ui_print "  build  : $BUILD_STAMP UTC";
+          ui_print "  variant: $VARIANT_LABEL";
           ui_print "  clang  : $CLANG_STR";
           ui_print "  root   : FinaSU / KernelSU, signature slot2";
           ui_print "  susfs  : $SUSFS_STATE";
@@ -550,7 +604,9 @@ jobs:
           sed -i "s/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/" anykernel.sh
           sed -i '/^backup_file /d;/^replace_string /d;/^insert_line /d;/^append_file /d;/^patch_fstab /d' anykernel.sh
           chmod +x anykernel.sh
-          NAME="star-FinaSU-$(date +%Y%m%d)-run${GITHUB_RUN_NUMBER}${PKG_SUFFIX}"
+          VARIANT_SUFFIX=""
+          if [ -n "${{ inputs.variant }}" ]; then VARIANT_SUFFIX="-${{ inputs.variant }}"; fi
+          NAME="star-FinaSU-$(date +%Y%m%d)-run${GITHUB_RUN_NUMBER}${PKG_SUFFIX}${VARIANT_SUFFIX}"
           zip -r9 "../${NAME}.zip" . -x "*.git*" > /dev/null
           cd ..
           ls -lh *.zip
@@ -560,7 +616,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: star-test-${{ github.run_number }}
-          name: star FinaSU kernel test build
+          name: star FinaSU kernel test build (${{ inputs.variant || 'default' }})
           body: |
             star (Xiaomi 11 Ultra) FinaSU built-in - TEST BUILD
 
@@ -569,7 +625,9 @@ jobs:
             - Kernel ${{ env.KV || '5' }}.${{ env.KP || '4' }}.${{ env.KS || '302' }}${{ env.KLOCAL }}, ZyC clang 14.0.6
             - KSU_SECOND_SIGNATURE_RELEASE=1 (slot2 = FinaSU release key, size 716)
             - preflight v2: 5.4 shim headers + global -include + devpts/umount retarget
-            - star-tune: SUSFS/exec patches (v02/v03/v04) + MGLRU in star_defconfig
+            - star-tune: SUSFS/exec patches = ${{ inputs.star_patches }}, MGLRU = ${{ inputs.mglru }}
+            - variant: ${{ inputs.variant || 'default' }}
+            - lockup diag (softlockup/hung_task 120s/wq_watchdog): ${{ inputs.lockup_diag }}
             - Package: AnyKernel3 zip
             - FinaSU release: ${{ env.FINASU_TAG }}
             - ksud embedded: ${{ env.KSUD_EMBED || 'false' }}
