@@ -40,6 +40,11 @@ on:
         required: false
         default: true
         type: boolean
+      lto:
+        description: 'Enable LTO (CONFIG_LTO_CLANG_THIN in star_defconfig); false = LTO_NONE, matching the reference 5.4.268 kernel'
+        required: false
+        default: true
+        type: boolean
       star_patches:
         description: 'Apply scripts/star-patches (v02/v03/v04 SUSFS/exec fixes); false = A/B build without them'
         required: false
@@ -68,6 +73,7 @@ jobs:
     env:
       STAR_MGLRU: ${{ inputs.mglru }}
       STAR_SUSFS_PATCHES: ${{ inputs.star_patches }}
+      STAR_LTO: ${{ inputs.lto }}
     steps:
       - name: Checkout this CI repo
         uses: actions/checkout@v4
@@ -225,7 +231,7 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}-${{ inputs.mglru }}-${{ inputs.star_patches }}
+          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}-${{ inputs.mglru }}-${{ inputs.star_patches }}-${{ inputs.lto }}
           max-size: 2G
 
       # 快速语法门：只编 KSU 子系统，~3-5 分钟暴露编译错误，全量构建前的闸门。
@@ -625,7 +631,7 @@ jobs:
             - Kernel ${{ env.KV || '5' }}.${{ env.KP || '4' }}.${{ env.KS || '302' }}${{ env.KLOCAL }}, ZyC clang 14.0.6
             - KSU_SECOND_SIGNATURE_RELEASE=1 (slot2 = FinaSU release key, size 716)
             - preflight v2: 5.4 shim headers + global -include + devpts/umount retarget
-            - star-tune: SUSFS/exec patches = ${{ inputs.star_patches }}, MGLRU = ${{ inputs.mglru }}
+            - star-tune: SUSFS/exec patches = ${{ inputs.star_patches }}, MGLRU = ${{ inputs.mglru }}, LTO = ${{ inputs.lto }}
             - variant: ${{ inputs.variant || 'default' }}
             - lockup diag (softlockup/hung_task 120s/wq_watchdog): ${{ inputs.lockup_diag }}
             - Package: AnyKernel3 zip

@@ -6,6 +6,8 @@
 #   STAR_SUSFS_PATCHES=false  -> 不应用 star-patches（排除 v02/v03/v04 的影响）
 #   STAR_MGLRU=false          -> 不改 star_defconfig 的 MGLRU 配置（保持内核树原样，
 #                                即 CONFIG_LRU_GEN=y 但不设 LRU_GEN_ENABLED）
+#   STAR_LTO=false            -> 关掉 star_defconfig 的 CONFIG_LTO_CLANG / THINLTO，
+#                                改用 CONFIG_LTO_NONE（A/B：排除 ThinLTO+clang14 的影响）
 #
 # 来源: 姊妹仓 venus-kernel-finaisu scripts/venus-tune.sh
 #   venus 里的 v01-ucsi-glink(ucsi_glink PMIC GLINK 状态机保护 + 小米私有
@@ -23,6 +25,7 @@ KERNEL_DIR="${1:?usage: star-tune.sh <kernel_dir> [verify]}"
 MODE="${2:-apply}"
 WANT_PATCHES="${STAR_SUSFS_PATCHES:-true}"
 WANT_MGLRU="${STAR_MGLRU:-true}"
+WANT_LTO="${STAR_LTO:-true}"
 PATCHES="v02-susfs-proc-ppos.patch v03-exec-fd-leak.patch v04-sus-path-no-tif.patch"
 is_applied() { git -C "$KERNEL_DIR" apply --check --reverse "$PATCH_DIR/$1" >/dev/null 2>&1; }
 FAIL=0
@@ -95,6 +98,39 @@ elif [ -f "$DEFCONFIG" ]; then
     fi
 else
     echo "::warning::$DEFCONFIG missing, skip config tweaks"
+fi
+
+# ---- LTO 开关（A/B）：参考内核 5.4.268-g284e1a90c6c0 用 CONFIG_LTO_NONE，
+# 而本树 star_defconfig 是 CONFIG_LTO_CLANG=y + LTO_CLANG_THIN=y + THINLTO=y，
+# 5.4 上的 ThinLTO 支持很早期，配合 clang 14 是"随机卡死/诡异行为"的重点嫌疑。
+# 关掉时把 LTO_CLANG* / THINLTO 置为 not set 并显式写 CONFIG_LTO_NONE=y。
+LTO_OFF_DONE=0
+if [ "$WANT_LTO" = "false" ] || [ "$WANT_LTO" = "0" ]; then
+    if [ ! -f "$DEFCONFIG" ]; then
+        echo "::warning::$DEFCONFIG missing, skip LTO tweak"
+    elif [ "$MODE" = "verify" ]; then
+        if grep -qx 'CONFIG_LTO_CLANG=y' "$DEFCONFIG" || grep -qx 'CONFIG_LTO_CLANG_THIN=y' "$DEFCONFIG"; then
+            echo "::error::LTO still enabled in star_defconfig but lto=false (unexpected)"
+            FAIL=1
+        else
+            echo "star-tune config gate: LTO disabled as requested - OK"
+        fi
+    else
+        if [ -n "$(tail -c 1 "$DEFCONFIG")" ]; then printf '\n' >> "$DEFCONFIG"; fi
+        sed -i -e 's/^CONFIG_LTO_CLANG=y/# CONFIG_LTO_CLANG is not set/' \
+               -e 's/^CONFIG_LTO_CLANG_THIN=y/# CONFIG_LTO_CLANG_THIN is not set/' \
+               -e 's/^CONFIG_LTO_CLANG_FULL=y/# CONFIG_LTO_CLANG_FULL is not set/' \
+               -e 's/^CONFIG_THINLTO=y/# CONFIG_THINLTO is not set/' \
+               -e 's/^# CONFIG_LTO_NONE is not set/CONFIG_LTO_NONE=y/' "$DEFCONFIG"
+        grep -qx 'CONFIG_LTO_NONE=y' "$DEFCONFIG" || printf 'CONFIG_LTO_NONE=y\n' >> "$DEFCONFIG"
+        if grep -qx 'CONFIG_LTO_CLANG=y' "$DEFCONFIG"; then
+            echo "::error::failed to disable LTO_CLANG in star_defconfig"
+            FAIL=1
+        else
+            echo "star-tune: LTO disabled (star_defconfig -> CONFIG_LTO_NONE=y)"
+            LTO_OFF_DONE=1
+        fi
+    fi
 fi
 
 [ "$FAIL" -eq 0 ] && echo "star-tune $MODE: PASS" || exit 1
