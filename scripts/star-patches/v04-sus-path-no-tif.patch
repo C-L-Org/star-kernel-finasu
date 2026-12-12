@@ -1,0 +1,22 @@
+diff --git a/fs/susfs.c b/fs/susfs.c
+index efd9c71..bf4ab9c 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -372,7 +372,16 @@ bool susfs_is_inode_sus_path(struct inode *inode)
+ #endif
+ {
+ 	struct fuse_inode *fi = NULL;
+-	if (!susfs_is_current_proc_umounted_app()) {
++	/*
++	 * star: drop the TIF_PROC_UMOUNTED requirement.  That thread flag is
++	 * only set for apps processed by sus_mount, so with an empty
++	 * mount_prefixes list every process fell through here and no sus_path
++	 * was ever hidden.  Upstream v2.4 keys only on the app uid range
++	 * (>= 10000, i.e. % 100000 to handle isolated processes) and keeps a
++	 * separate FUSE branch; we mirror that while reusing the existing
++	 * per-inode uid comparison below.
++	 */
++	if (!susfs_is_current_app_uid()) {
+ 		return false;
+ 	}
+ 	if (!inode->i_mapping) {

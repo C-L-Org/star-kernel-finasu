@@ -4,21 +4,21 @@ on:
   workflow_dispatch:
     inputs:
       ksu_ref:
-        description: 'FinaSU git ref'
+        description: 'Official FinaSU release tag, or latest (kernel/manager/ksud resolved together)'
         required: false
-        default: 'v1.5.0'
+        default: 'v2.0.2'
       kernel_repo:
         description: 'kernel source repo (owner/name)'
         required: false
         default: 'C-L-Org/android_kernel_xiaomi_sm8350_miyume'
       kernel_ref:
-        description: 'kernel source ref'
+        description: 'kernel source ref (tracepoint = ONLY supported backend; inline-* branches are archived experiments, do not use for release)'
         required: false
         default: 'main'
       disable_preinit:
-        description: 'Diagnostic: disable KSU preinit (bisect boot loop)'
+        description: 'Disable KSU preinit runner (compiled in, off at runtime; default on for 5.4 Inline stability)'
         required: false
-        default: false
+        default: true
         type: boolean
       disable_susfs:
         description: 'Diagnostic: disable SUSFS entirely (bisect boot loop)'
@@ -26,10 +26,34 @@ on:
         default: false
         type: boolean
       embed_ksud:
-        description: 'Embed ksud into AnyKernel3 (default false: 包内不再内嵌 ksud，管理器单独安装)'
+        description: 'Embed matching ksud into AnyKernel3 (default true: 覆盖设备旧版，避免版本不匹配耗电/模块失效)'
+        required: false
+        default: true
+        type: boolean
+      lockup_diag:
+        description: 'Diagnostic: enable LOCKUP_DETECTOR / SOFTLOCKUP_DETECTOR / DETECT_HUNG_TASK(120s) / WQ_WATCHDOG so a hang dumps stacks'
         required: false
         default: false
         type: boolean
+      mglru:
+        description: 'Enable MGLRU (CONFIG_LRU_GEN_ENABLED=y in star_defconfig); false = A/B build without MGLRU'
+        required: false
+        default: true
+        type: boolean
+      lto:
+        description: 'Enable LTO (CONFIG_LTO_CLANG_THIN in star_defconfig); false = LTO_NONE, matching the reference 5.4.268 kernel'
+        required: false
+        default: true
+        type: boolean
+      star_patches:
+        description: 'Apply scripts/star-patches (v02/v03/v04 SUSFS/exec fixes); false = A/B build without them'
+        required: false
+        default: true
+        type: boolean
+      variant:
+        description: '可选标签，附加到包名与 release 说明（如 diag / no-mglru / no-starpatches）'
+        required: false
+        default: ''
 
       kernel_release:
         description: '覆盖内核 release（如 5.4.210-qgki-g71d7658432ee），留空=默认 5.4.302-Neko-CL-<日期>-<随机>'
@@ -46,11 +70,21 @@ jobs:
     permissions:
       contents: write
       actions: read
+    env:
+      STAR_MGLRU: ${{ inputs.mglru }}
+      STAR_SUSFS_PATCHES: ${{ inputs.star_patches }}
+      STAR_LTO: ${{ inputs.lto }}
     steps:
       - name: Checkout this CI repo
         uses: actions/checkout@v4
         with:
           path: ci
+
+      - name: Resolve matching FinaSU release
+        env:
+          FINASU_REF: ${{ inputs.ksu_ref || 'latest' }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 ci/scripts/resolve-finasu.py
 
       - name: Checkout kernel sources
         run: |
@@ -64,12 +98,42 @@ jobs:
         run: |
           bash ci/scripts/sched-tune.sh "$PWD/kernel"
 
+      # star 侧只带设备无关的 SUSFS/exec 修补（v01 ucsi_glink 是 venus 充电路径，
+      # 不适用于 star）+ MGLRU 配置（改 star_defconfig）。
+      # 两个 A/B 开关：STAR_MGLRU / STAR_SUSFS_PATCHES（false = 跳过对应项）。
+      - name: "star tune (susfs/exec patches + MGLRU in star_defconfig)"
+        run: |
+          bash ci/scripts/star-tune.sh "$PWD/kernel"
+
       - name: Clone FinaSU into KernelSU/
         run: |
           rm -rf kernel/KernelSU
-          git clone --depth 1 --branch "${{ inputs.ksu_ref || 'master' }}" \
+          git clone --depth 1 --branch "$FINASU_TAG" \
             https://github.com/LyraVoid/FinaSU.git kernel/KernelSU
           echo "FinaSU HEAD: $(git -C kernel/KernelSU rev-parse --short HEAD)"
+          # star: allow shell (uid 2000) su — FinaSU release defaults allow_shell=false,
+          # which blocks 'adb shell su' entirely (allowlist never grants shell).
+          sed -i 's/^bool allow_shell = false;$/bool allow_shell = true;/' kernel/KernelSU/kernel/core/init.c
+          grep -n "allow_shell" kernel/KernelSU/kernel/core/init.c | head -3
+          # star: FinaSU v1.8.2 added shell-su extra checks (allow_shell + shell_su_adb_only +
+          # is_adbd sid cache). Allow uid 2000 directly in allowed_for_su so adb shell su works.
+          sed -i 's/    return is_manager() || ksu_is_allow_uid_for_current(current_uid().val);/    return is_manager() || current_uid().val == 2000 || ksu_is_allow_uid_for_current(current_uid().val);/' kernel/KernelSU/kernel/supercall/perm.c
+          grep -n "allowed_for_su" kernel/KernelSU/kernel/supercall/perm.c | head -3
+
+      - name: Patch FinaSU Inline sucompat (basename match + kernel fd exec)
+        run: |
+          # 官方 Inline 版（kernel/extension/susfs.c）只认绝对路径
+          # "/system/bin/su"，且命中后只把 filename 改名成 /data/adb/ksud，
+          # 仍由调用方 creds 做一次 namei -> 非特权域（Termux 等
+          # untrusted_app/app_data_file）被 SELinux 拒成 EACCES。
+          # 这里改成 basename=="su" 匹配 + 内核侧 filp_open/fd_install +
+          # AT_EMPTY_PATH 执行，与 syscall-hook 版 sucompat 等价。
+          # star_defconfig 未声明 Inline 后端（走 Tracepoint），此补丁按门禁自动跳过。
+          if grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y' kernel/arch/arm64/configs/star_defconfig; then
+            python3 ci/scripts/patch_fsu_inline_sucompat.py kernel/KernelSU/kernel/extension/susfs.c
+          else
+            echo "not the SUSFS Inline backend, sucompat patch skipped"
+          fi
 
       - name: Integrate SUSFS 5.4 into FinaSU kernel tree
         run: |
@@ -79,14 +143,20 @@ jobs:
           KDIR_OVERRIDE="$PWD/kernel" bash ci/scripts/susfs-setup.sh \
             || echo "::warning::susfs-setup partially applied; preflight compensates"
 
-      # FinaSU v1.4.2 管理器的 ksud 要求内核 SUSFS 版本字符串精确等于 v2.3.0，
-      # 否则判定 unknown_protocol（SUSFS 页只读、全功能不可用）。内核树是
-      # v2.1.0，但 wire 协议（CMD 编号 + st_susfs 结构）与 v2.3.0 完全兼容，
-      # 故让内核如实汇报 v2.3.0，并顺手修 ctime 伪装标志的笔误。
-      - name: Point kernel SUSFS at v2.3.0 wire protocol (FinaSU manager)
+      # FinaSU v1.8.2 的 ksud 要求内核 SUSFS 版本字符串落在 audit 集合里
+      # （v2.3.0 / v2.4.0），否则判定 unknown_protocol（SUSFS 页只读、全功能不可用）。
+      # 内核树做的是 v2.4.0 wire 协议，故让内核如实汇报 v2.4.0，并顺手修 ctime 伪装笔误。
+      - name: Point kernel SUSFS at v2.4.0 wire protocol (FinaSU manager)
         run: |
           chmod +x ci/scripts/susfs-version.sh
           bash ci/scripts/susfs-version.sh "$PWD/kernel"
+
+      # 让 spoof_uname 同时覆盖 /proc/version 与 /proc/sys/kernel/{osrelease,version}，
+      # 使系统「内核版本」显示与软件读取也显示伪装值（默认只 hook uname() 系统调用）。
+      - name: SUSFS uname spoof for /proc/version and osrelease
+        run: |
+          chmod +x ci/scripts/susfs-uname-proc.sh
+          bash ci/scripts/susfs-uname-proc.sh "$PWD/kernel"
 
       - name: Preflight (5.4 shim headers, Kbuild injection, devpts, umount)
         run: |
@@ -161,7 +231,7 @@ jobs:
       - name: ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}
+          key: star-${{ inputs.disable_preinit }}-${{ inputs.disable_susfs }}-${{ inputs.mglru }}-${{ inputs.star_patches }}-${{ inputs.lto }}
           max-size: 2G
 
       # 快速语法门：只编 KSU 子系统，~3-5 分钟暴露编译错误，全量构建前的闸门。
@@ -193,11 +263,20 @@ jobs:
               --enable KSU_SUSFS_OPEN_REDIRECT --enable KSU_SUSFS_SUS_MAP \
               --enable KSU_DYNAMIC_MANAGER
           fi
+          # ---- 诊断：卡死/长时间阻塞检测（lockup_diag=true 时开启）----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              --enable LOCKUP_DETECTOR --enable SOFTLOCKUP_DETECTOR \
+              --enable DETECT_HUNG_TASK --enable WQ_WATCHDOG --enable DEBUG_FS
+            ./scripts/config --file out/.config --set-val DEFAULT_HUNG_TASK_TIMEOUT 120
+            echo "lockup diag: LOCKUP/SOFTLOCKUP + DETECT_HUNG_TASK(120s) + WQ_WATCHDOG enabled"
+          fi
           # ---- 功耗调优：默认 governor = schedutil ----
           bash ../ci/scripts/power-tune.sh "$PWD"
           make -j$(nproc) O=out olddefconfig
           bash ../ci/scripts/power-tune.sh "$PWD" verify
           bash ../ci/scripts/sched-tune.sh "$PWD" verify
+          bash ../ci/scripts/star-tune.sh "$PWD" verify
 
           # flask.h 是 security/selinux 目录构建时才生成的（out/security/selinux/flask.h），
           # 但 kernelsu 的 objsec.h 会 include 它；先单独生成，避免竞态。
@@ -208,6 +287,22 @@ jobs:
           make -j$(nproc) O=out drivers/kernelsu/kernelsu.o \
             || make -j$(nproc) O=out drivers/kernelsu/
           echo "=== gate: PASS ==="
+
+      - name: SUSFS Inline direct-entry gate
+        run: |
+          # 官方门禁：Inline 后端要求 7 个文件都存在直调入口，缺一个就 fail，
+          # 避免出现“能编能刷但功能缺失/卡开机”的包。
+          if ! grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y' \
+              "$PWD/kernel/arch/arm64/configs/star_defconfig" 2>/dev/null; then
+            echo "not the SUSFS Inline backend, gate skipped"
+            exit 0
+          fi
+          SCRIPT="$PWD/kernel/KernelSU/kernel/tools/check_susfs_inline.sh"
+          if [ ! -f "$SCRIPT" ]; then
+            echo "::error::check_susfs_inline.sh missing from this FinaSU ref; refusing to build Inline without the gate"
+            exit 1
+          fi
+          bash "$SCRIPT" "$PWD/kernel"
 
       - name: Build kernel
         run: |
@@ -251,6 +346,23 @@ jobs:
             echo "custom build timestamp: $KTS"
           fi
 
+          # disable_preinit=true：preinit 仍然编译（保证符号存在），
+          # 但把运行时开关默认置 false，init 不会被换名执行 runner。
+          if [ "${{ inputs.disable_preinit || 'false' }}" = "true" ]; then
+            P=KernelSU/kernel/preinit/preinit.c
+            if [ -f "$P" ]; then
+              sed -i 's/^static bool ksu_preinit_enabled = true;/static bool ksu_preinit_enabled = false;/' "$P"
+              grep -n "static bool ksu_preinit_enabled" "$P"
+              if ! grep -q "ksu_preinit_enabled = false" "$P"; then
+                echo "::error::failed to patch preinit runtime default"
+                exit 1
+              fi
+            else
+              echo "::error::$P missing from this FinaSU ref"
+              exit 1
+            fi
+          fi
+
           make -j$(nproc) O=out star_defconfig
 
           if [ "${{ inputs.disable_susfs || 'false' }}" = "true" ]; then
@@ -272,15 +384,53 @@ jobs:
               --enable KSU_SUSFS_OPEN_REDIRECT --enable KSU_SUSFS_SUS_MAP \
               --enable KSU_DYNAMIC_MANAGER
           fi
+          # hook 后端：choice 依赖 KSU_SUSFS=y 才会在 olddefconfig 时保留，
+          # 单靠 defconfig 里的 INLINE=y 会被 choice 默认值(Tracepoint)覆盖。
+          # 因此按内核树的 defconfig 显式开关，且只在该树声明 Inline 时才动，
+          # 不污染 main 分支（main 无直调点，强开 Inline 会触发门禁失败）。
+          if grep -q '^CONFIG_KSU_HOOK_SUSFS_INLINE=y' arch/arm64/configs/star_defconfig; then
+            echo "hook backend: SUSFS Inline (explicit enable)"
+            ./scripts/config --file out/.config \
+              --enable KSU_HOOK_SUSFS_INLINE --disable KSU_HOOK_TRACEPOINT
+          else
+            echo "hook backend: Tracepoint (default)"
+          fi
 
           # 不要 -g<sha> 后缀，只用我们自己的 Neko-CL 版本号
           ./scripts/config --file out/.config --set-str LOCALVERSION ""
           ./scripts/config --file out/.config --disable LOCALVERSION_AUTO
 
+          # ---- 诊断：卡死/长时间阻塞检测（lockup_diag=true 时开启）----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              --enable LOCKUP_DETECTOR --enable SOFTLOCKUP_DETECTOR \
+              --enable DETECT_HUNG_TASK --enable WQ_WATCHDOG --enable DEBUG_FS
+            ./scripts/config --file out/.config --set-val DEFAULT_HUNG_TASK_TIMEOUT 120
+            echo "lockup diag: LOCKUP/SOFTLOCKUP + DETECT_HUNG_TASK(120s) + WQ_WATCHDOG enabled"
+          fi
           # ---- 功耗调优：默认 governor = schedutil ----
           bash ../ci/scripts/power-tune.sh "$PWD"
           make -j$(nproc) O=out olddefconfig
           bash ../ci/scripts/power-tune.sh "$PWD" verify
+          # preinit 是否参与编译由 workflow 输入决定：
+          # - disable_preinit=false：preinit 完整生效（编译 + 运行时启用）
+          # - disable_preinit=true ：preinit 仍编译（符号必须存在），但 preinit.c 里的
+          #   运行时开关默认改为 false，init 不会被换名执行 runner（用于二分定位）。
+          # Inline 后端的 fs/exec.c 无条件直调 ksu_setup_preinit_file /
+          # ksu_preinit_handle_post_execveat；缺 out/usr/include 时 preinit.o 不编译，
+          # 这两个符号就不存在 -> ld.lld undefined symbol（run46 即此失败）。
+          # 所以 headers_install 必须始终执行。
+          PREINIT_ARG="KSU_REQUIRE_PREINIT=1"
+          make -j$(nproc) O=out headers_install
+          if [ -d out/usr/include ]; then
+            echo "preinit headers: out/usr/include OK ($(ls out/usr/include | wc -l) entries)"
+          else
+            echo "::error::headers_install did not produce out/usr/include; preinit symbol would be missing"
+            exit 1
+          fi
+          if [ "${{ inputs.disable_preinit || 'false' }}" = "true" ]; then
+            echo "preinit: compiled in, disabled at RUNTIME (preinit.c default=false)"
+          fi
 
           # 与门禁同理：先确保 flask.h 已生成，避免与 selinux 目录构建竞态
           make -j$(nproc) O=out security/selinux/flask.h \
@@ -305,6 +455,7 @@ jobs:
           # ---- 功耗调优门禁 ----
           bash ../ci/scripts/power-tune.sh "$PWD" verify || MISSING=1
           bash ../ci/scripts/sched-tune.sh "$PWD" verify || MISSING=1
+          bash ../ci/scripts/star-tune.sh "$PWD" verify || MISSING=1
           if [ "${{ inputs.disable_susfs || 'false' }}" = "true" ]; then
             RESIDUE=$(grep -E 'CONFIG_KSU_SUSFS' out/.config | grep '=y' || true)
             if [ -n "$RESIDUE" ]; then
@@ -320,15 +471,60 @@ jobs:
             exit 1
           fi
           echo "KSU/SUSFS config gate: PASS"
+          # ---- 诊断门禁：确认卡死检测真的编进去了 ----
+          if [ "${{ inputs.lockup_diag || 'false' }}" = "true" ]; then
+            DIAGBAR=0
+            for sym in CONFIG_LOCKUP_DETECTOR CONFIG_SOFTLOCKUP_DETECTOR CONFIG_DETECT_HUNG_TASK CONFIG_WQ_WATCHDOG; do
+              if ! grep -qx "$sym=y" out/.config; then
+                echo "::error::$sym=y missing (lockup diag not effective)"
+                DIAGBAR=1
+              fi
+            done
+            if [ "$DIAGBAR" -ne 0 ]; then exit 1; fi
+            echo "lockup diag config gate: PASS"
+          fi
+          # 官网口径：以编译器真正读取的 out/include/config/auto.conf 为准，
+          # 而不是只看 out/.config（olddefconfig 之后再解析可能产生差异）。
+          if [ -f out/include/config/auto.conf ]; then
+            for sym in CONFIG_KSU CONFIG_KPROBES CONFIG_EXT4_FS; do
+              if ! grep -qx "$sym=y" out/include/config/auto.conf; then
+                echo "::error::$sym=y missing from auto.conf"
+                exit 1
+              fi
+            done
+            if ! grep -qx "CONFIG_HEADERS_INSTALL=y" out/include/config/auto.conf; then
+              echo "::error::CONFIG_HEADERS_INSTALL=y missing from auto.conf (Inline exec.c needs preinit symbols)"
+              exit 1
+            fi
+            echo "auto.conf config gate: PASS"
+          else
+            echo "::warning::out/include/config/auto.conf not found, auto.conf gate skipped"
+          fi
 
           # D1 修补：不传 KSU_SECOND_SIGNATURE_RELEASE=1 时，
           # FINASU_TRUSTED_* 回落到 slot1（KSU 官方签名），slot2 白注入。
+          set -o pipefail
           make -j$(nproc) O=out LOCALVERSION="$KLOCAL" \
             ${KV:+VERSION=$KV} ${KP:+PATCHLEVEL=$KP} ${KS:+SUBLEVEL=$KS} \
+            $PREINIT_ARG \
             KSU_SECOND_SIGNATURE_RELEASE=1 \
             KSU_EXPECTED_SIZE2=716 \
             KSU_EXPECTED_HASH2=2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458 \
-            Image Image.gz dtbs
+            Image Image.gz dtbs 2>&1 | tee /tmp/build.log
+          # 官网口径：确认构建日志打印的 manager signature(slot2) 与要安装的管理器一致
+          echo "=== manager signature slots (from build log) ==="
+          grep -E 'KernelSU Manager signature' /tmp/build.log | tail -4 || true
+          if [ "${{ inputs.disable_susfs || 'false' }}" != "true" ]; then
+            if ! grep -q 'KernelSU Manager signature size2: 716' /tmp/build.log; then
+              echo "::error::slot2 size 716 not found in build log; KSU_EXPECTED_SIZE2 not applied"
+              exit 1
+            fi
+            if ! grep -q 'KernelSU Manager signature hash2: 2d89b50aaf1db013c2b6738f973f48b62ea21a3a8d7216bfec3521065d448458' /tmp/build.log; then
+              echo "::error::slot2 hash mismatch in build log"
+              exit 1
+            fi
+            echo "signature slot2 gate: PASS"
+          fi
 
       - name: Collect artifacts
         run: |
@@ -357,39 +553,45 @@ jobs:
           # ---- 可选：内置 ksud（embed_ksud=false 用于验证内核侧 su fallback）----
           # 注意：boolean 输入在表达式里用 || 处理会把 false 当成 falsy 而回落到 true，因此这里直接引用字串。
           EMBED_KSUD="${{ inputs.embed_ksud }}"
-          EMBED_KSUD="${EMBED_KSUD:-false}"
+          EMBED_KSUD="${EMBED_KSUD:-true}"
           echo "EMBED_KSUD=$EMBED_KSUD"
           echo "KSUD_EMBED=$EMBED_KSUD" >> $GITHUB_ENV
           if [ "$EMBED_KSUD" = "true" ]; then
-            KSAPK_URL="https://github.com/LyraVoid/FinaSU/releases/download/v1.5.0/FinaSU_v1.5.0_33174-release.apk"
-            if curl -fL --retry 3 --connect-timeout 20 -o /tmp/fina.apk "$KSAPK_URL"; then
-              if unzip -o -j /tmp/fina.apk "lib/arm64-v8a/libksud.so" -d /tmp/kx > /dev/null; then
-                cp /tmp/kx/libksud.so ./ksud
-                chmod 755 ./ksud
-                echo "ksud injected: $(stat -c %s ./ksud) bytes"
-              else
-                echo "::warning::libksud.so not found in APK"
-              fi
-            else
-              echo "::warning::APK download failed, AK3 will NOT contain ksud"
-            fi
-            cat ../ci/scripts/ak3-ksud.sh >> anykernel.sh
+            curl -fL --retry 3 --connect-timeout 20 -o /tmp/fina.apk "$FINASU_APK_URL"
+            echo "$FINASU_APK_SHA256  /tmp/fina.apk" | sha256sum -c -
+            mkdir -p /tmp/kx
+            unzip -o -j /tmp/fina.apk "lib/arm64-v8a/libksud.so" -d /tmp/kx
+            test -s /tmp/kx/libksud.so
+            cp /tmp/kx/libksud.so ./ksud
+            chmod 755 ./ksud
+            # ARM64 payload cannot execute on the x86 CI runner.
+            python3 -c 'import pathlib; p=pathlib.Path("ksud").read_bytes(); assert p[:4] == b"\x7fELF" and int.from_bytes(p[18:20], "little") == 183, "ksud must be an ARM64 ELF"'
+            sha256sum ./ksud > ksud.sha256
+            printf '%s\n' "$FINASU_TAG" > finasu-release.txt
           else
             echo "::notice::ksud NOT embedded - kernel-side su fallback test build"
           fi
-          
+          # 无论是否内嵌都追加 ksud 处理脚本：
+          #   包内有 ksud -> 安装/覆盖设备上的版本；
+          #   包内无 ksud -> 删除设备上的旧版本（旧 ksud + 新管理器会后台重试，
+          #   实测空载 2.65W vs 匹配版本 1.32W）。
+          cat ../ci/scripts/ak3-ksud.sh >> anykernel.sh
+
           # ---- TWRP 显示：内核详细信息 + 共创者 ----
           BUILD_STAMP=$(date -u +%Y%m%d-%H%MZ)
           CLANG_STR=$(clang --version | head -1 | cut -c1-48)
           if [ "${{ inputs.disable_susfs || 'false' }}" = "true" ]; then SUSFS_STATE=disabled; else SUSFS_STATE=enabled; fi
-          if [ "$EMBED_KSUD" = "true" ]; then KSUD_STATE=embedded; else KSUD_STATE=not_embedded; fi
+          if [ "$EMBED_KSUD" = "true" ]; then KSUD_STATE=embedded; else KSUD_STATE="not_embedded (stale removed)"; fi
+          VARIANT_LABEL="${{ inputs.variant }}"
+          if [ -z "$VARIANT_LABEL" ]; then VARIANT_LABEL="default"; fi
           # 不加引号的 heredoc：让 $NEKO_VER / $BUILD_STAMP 等在 CI 侧就展开
           cat >> anykernel.sh <<AK3EOF
-          
+
           ui_print " ";
           ui_print "  star (Xiaomi 11 Ultra) FinaSU kernel";
           ui_print "  kernel : 5.4.302-$NEKO_VER";
           ui_print "  build  : $BUILD_STAMP UTC";
+          ui_print "  variant: $VARIANT_LABEL";
           ui_print "  clang  : $CLANG_STR";
           ui_print "  root   : FinaSU / KernelSU, signature slot2";
           ui_print "  susfs  : $SUSFS_STATE";
@@ -397,7 +599,6 @@ jobs:
           ui_print "  author : cvbyisme & LuNanzhi";
           ui_print " ";
           AK3EOF
-          
 
           sed -i "s/^kernel.string=.*/kernel.string=star-FinaSU 5.4.302-$NEKO_VER by cvby/" anykernel.sh
           sed -i "s/^device.name1=.*/device.name1=star/" anykernel.sh
@@ -409,7 +610,9 @@ jobs:
           sed -i "s/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/" anykernel.sh
           sed -i '/^backup_file /d;/^replace_string /d;/^insert_line /d;/^append_file /d;/^patch_fstab /d' anykernel.sh
           chmod +x anykernel.sh
-          NAME="star-FinaSU-$(date +%Y%m%d)-run${GITHUB_RUN_NUMBER}${PKG_SUFFIX}"
+          VARIANT_SUFFIX=""
+          if [ -n "${{ inputs.variant }}" ]; then VARIANT_SUFFIX="-${{ inputs.variant }}"; fi
+          NAME="star-FinaSU-$(date +%Y%m%d)-run${GITHUB_RUN_NUMBER}${PKG_SUFFIX}${VARIANT_SUFFIX}"
           zip -r9 "../${NAME}.zip" . -x "*.git*" > /dev/null
           cd ..
           ls -lh *.zip
@@ -419,7 +622,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: star-test-${{ github.run_number }}
-          name: star FinaSU kernel test build
+          name: star FinaSU kernel test build (${{ inputs.variant || 'default' }})
           body: |
             star (Xiaomi 11 Ultra) FinaSU built-in - TEST BUILD
 
@@ -428,8 +631,13 @@ jobs:
             - Kernel ${{ env.KV || '5' }}.${{ env.KP || '4' }}.${{ env.KS || '302' }}${{ env.KLOCAL }}, ZyC clang 14.0.6
             - KSU_SECOND_SIGNATURE_RELEASE=1 (slot2 = FinaSU release key, size 716)
             - preflight v2: 5.4 shim headers + global -include + devpts/umount retarget
+            - star-tune: SUSFS/exec patches = ${{ inputs.star_patches }}, MGLRU = ${{ inputs.mglru }}, LTO = ${{ inputs.lto }}
+            - variant: ${{ inputs.variant || 'default' }}
+            - lockup diag (softlockup/hung_task 120s/wq_watchdog): ${{ inputs.lockup_diag }}
             - Package: AnyKernel3 zip
+            - FinaSU release: ${{ env.FINASU_TAG }}
             - ksud embedded: ${{ env.KSUD_EMBED || 'false' }}
+            ${{ inputs.disable_preinit == true && '- preinit: DISABLED - initrc/*.rc, preinit/ and some early sync will NOT work (official doc)' || '- preinit: enabled (KSU_REQUIRE_PREINIT=1)' }}
 
             Install: flash in TWRP or a kernel flasher app.
             Manager: FinaSU manager matching the slot2 signature.
@@ -439,4 +647,3 @@ jobs:
           draft: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-

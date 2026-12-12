@@ -91,58 +91,20 @@ fi
 
 echo "=== [preflight] optional: disable preinit (DISABLE_PREINIT=true) ==="
 # 二分定位用：preinit 是 5.4 上最可疑的运行时路径。
-# 教训：只用 -DKSU_NO_PREINIT 不可靠——某些调用方（syscall_event_bridge.c、
-# ksud_integration.c、dispatch.c）自己 extern 声明或经 LTO 全程序分析后
-# 仍然产生外部引用，最终 vmlinux 链接报 undefined symbol。
-# 稳妥做法：提供一份真实的空实现 stub 文件，从 Kbuild 摘掉 preinit 对象。
+# 历史教训（run46/run47）：只靠 -DKSU_NO_PREINIT 或在 preflight 里摘掉
+# preinit 对象 + 补 stub，都会漏掉 Inline 后端 fs/exec.c 直调的
+# ksu_setup_preinit_file / ksu_preinit_handle_post_execveat，最终 vmlinux
+# 链接 undefined symbol。现在改为「照常编译 preinit，运行时关开关」。
 if [ "${DISABLE_PREINIT:-false}" = "true" ]; then
-  sed -i 's|^kernelsu-objs += preinit/preinit\.o$||' "$KB"
-  sed -i 's|^kernelsu-objs += preinit/blob\.o$||' "$KB"
-
-  POF="$SUDIR/extension/ksu54_preinit_off.c"
-  if [ ! -f "$POF" ]; then
-    cat > "$POF" <<'EOF'
-/*
- * ksu54_preinit_off.c - diagnostic build: preinit disabled.
- * Real definitions (not macros): every caller of the preinit interface
- * resolves against these no-ops, regardless of how it declares them.
- */
-#include <linux/types.h>
-#include <asm/ptrace.h>
-
-void ksu_preinit_init(void)
-{
-}
-
-void ksu_preinit_exit(void)
-{
-}
-
-bool ksu_preinit_handle_execve(const char __user **filename_user,
-                               const char __user *const __user *argv_user,
-                               int orig_nr, struct pt_regs *regs, long *ret)
-{
-    return false;
-}
-
-void ksu_preinit_release(void)
-{
-}
-
-bool ksu_preinit_enabled_param(void)
-{
-    return false;
-}
-EOF
-    echo "  created extension/ksu54_preinit_off.c"
-  else
-    echo "  extension/ksu54_preinit_off.c exists (skip)"
-  fi
-
-  if ! grep -q 'ksu54_preinit_off.o' "$KB"; then
-    printf '\nkernelsu-objs += extension/ksu54_preinit_off.o\n' >> "$KB"
-  fi
-  echo "  preinit objects removed + ksu54_preinit_off.o registered"
+  # Inline 后端的 fs/exec.c 会无条件直调 ksu_setup_preinit_file /
+  # ksu_preinit_handle_post_execveat。若在这里摘掉 preinit 对象再补 stub，
+  # 就必须同步维护 stub 里的全部符号（run46 就是因为 stub 少这两个而链接失败）。
+  # 现在统一交给 workflow：
+  #   - headers_install 恒执行 -> preinit.o / blob.o 正常编译，符号存在
+  #   - Build kernel 里把 preinit.c 的运行时开关默认改为 false -> init 不被换名
+  # 因此这里不再摘对象、不再生成 stub。
+  echo "  preinit: left compiled in, runtime switch disabled by workflow (no stub)"
+  echo "  preinit left disabled at runtime (workflow handled)"
 else
   echo "  preinit left enabled (default)"
 fi
@@ -415,6 +377,44 @@ else
   echo "  rules.c missing (skip)"
 fi
 
+echo "=== [preflight] 5.7/6: pin 5.4 AVC reset seqno to 0 (FinaSU v1.5.0 generation) ==="
+# FinaSU v1.5.0 (#3964) 把 reset_avc_cache() 从硬编码 0 改为传真实 policy
+# generation（pol->latest_granting，每次 apply/sepolicy 更新 +1）。5.4 的
+# avc_insert() 拿 avd->seqno 与 avc_cache.latest_notif 比较：generation 递增后，
+# 并发中的权限检查仍持旧 seqno -> 每次插入都判定过期（-EAGAIN，条目不写缓存，
+# 权限检查反复走慢路径）并 pr_warn 刷屏。5.4 没有 5.7+ 的 policy generation
+# 语义，所以把两处调用点降回 0（与 v1.4.2 完全一致）；latest_granting 字段与
+# #3969 的原生 type 标记逻辑保持不变（KSU 内部使用）。
+if [ -f "$RUL" ]; then
+  if grep -q 'ksu54_reset_seqno' "$RUL"; then
+    echo "  already pinned to 0"
+  elif grep -q 'reset_avc_cache(pol->latest_granting)' "$RUL"; then
+python3 - "$RUL" <<'PYRESET'
+import sys
+p = sys.argv[1]
+s = open(p, encoding='utf-8').read()
+old = '    reset_avc_cache(pol->latest_granting);'
+n = s.count(old)
+if n < 1:
+    sys.exit('  ERROR: reset_avc_cache(pol->latest_granting) call site not found')
+new = ('    /* ksu54_reset_seqno: 5.4 avc_insert compares avd->seqno against\n'
+       '     * avc_cache.latest_notif; a rising policy generation makes concurrent\n'
+       '     * AVC inserts look stale (-EAGAIN, entry dropped) and spams pr_warn.\n'
+       '     * 5.4 has no 5.7+ policy-generation semantics, so keep the v1.4.2\n'
+       '     * behaviour (seqno 0) here.  latest_granting is still maintained for\n'
+       '     * KSU internal original-type tracking (#3969). */\n'
+       '    reset_avc_cache(0);')
+s = s.replace(old, new)
+open(p, 'w', encoding='utf-8').write(s)
+print('  pinned %d reset_avc_cache call site(s) to 0' % n)
+PYRESET
+  else
+    echo "  no v1.5.0 generation call site (v1.4.x)"
+  fi
+else
+  echo "  rules.c missing (skip)"
+fi
+
 echo "=== [preflight] 5.8/6: rate-limit SELinux avc notif warn (5.4 seqno mismatch) ==="
 # FinaSU v1.5.0 用 selinux_status_update_policyload() 传真实 policy seqno，
 # 5.4 的 avc_cache.latest_notif 与之不同步，每次 notify 都 pr_warn 一行；
@@ -464,9 +464,13 @@ chk "namespace.c exports do_mount"       "grep -q 'EXPORT_SYMBOL(do_mount)' '$KD
 chk "su_mount_ns.c uses do_mount"        "grep -q 'do_mount' '$SUDIR/infra/su_mount_ns.c'"
 chk "rules.c destroy-old guarded"         "grep -q 'ksu54_rules_fix' '$SUDIR/selinux/rules.c'"
 chk "rules.c status_update guarded"       "grep -q 'ksu54_status_guard' '$SUDIR/selinux/rules.c'"
+chk "rules.c AVC reset seqno pinned"      "grep -q 'ksu54_reset_seqno' '$SUDIR/selinux/rules.c' || ! grep -q 'reset_avc_cache(pol->latest_granting)' '$SUDIR/selinux/rules.c'"
 
 if [ "${DISABLE_PREINIT:-false}" = "true" ]; then
-  chk "preinit disabled (stub + objs removed)" "grep -q 'ksu54_preinit_off.o' '$SUDIR/Kbuild' && ! grep -q 'preinit/preinit\.o' '$SUDIR/Kbuild'"
+  # 现行逻辑（bd8f1de4）：preinit 照常编译，符号必须存在（SUSFS 直调需要），
+  # 运行时开关由 workflow 的 Build kernel 步骤改成 ksu_preinit_enabled = false。
+  # 因此这里只确认没有残留的旧 stub（旧逻辑会摘对象补 ksu54_preinit_off.o）。
+  chk "preinit kept compiled (runtime switch handled by workflow)" "! grep -q 'ksu54_preinit_off' '$SUDIR/Kbuild'"
 fi
 
 if [ "${DISABLE_SUSFS:-false}" = "true" ]; then

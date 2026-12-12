@@ -1,0 +1,22 @@
+diff --git a/fs/susfs.c b/fs/susfs.c
+index efd9c71..e58c844 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -2315,6 +2315,8 @@ static ssize_t susfs_hide_modules_proc_read(struct file *file, char __user *buf,
+ 	if (len > count)
+ 		len = count;
+ 	ret = copy_to_user(buf, tmp, len) ? -EFAULT : len;
++	if (ret > 0)
++		*ppos += ret;
+ 	kfree(tmp);
+ 	return ret;
+ }
+@@ -2378,6 +2380,8 @@ static ssize_t susfs_hide_mounts_proc_read(struct file *file, char __user *buf,
+ 	if (len > count)
+ 		len = count;
+ 	ret = copy_to_user(buf, tmp, len) ? -EFAULT : len;
++	if (ret > 0)
++		*ppos += ret;
+ 	kfree(tmp);
+ 	return ret;
+ }

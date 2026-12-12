@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # ============================================================
-# star-kernel-finaisu 日志采集脚本
+# star-kernel-finasu 日志采集脚本
 # 用法（需要 root）：
 #     su -c 'sh /data/local/tmp/collect-logs.sh'
 # 产物：/sdcard/Download/star-logs-<时间戳>.zip
