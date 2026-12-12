@@ -9,7 +9,7 @@
 #   STAR_LTO=false            -> 关掉 star_defconfig 的 CONFIG_LTO_CLANG / THINLTO，
 #                                改用 CONFIG_LTO_NONE（A/B：排除 ThinLTO+clang14 的影响）
 #
-# 来源: 姊妹仓 venus-kernel-finaisu scripts/venus-tune.sh
+# 来源: 姊妹仓 venus-kernel-finasu scripts/venus-tune.sh
 #   venus 里的 v01-ucsi-glink(ucsi_glink PMIC GLINK 状态机保护 + 小米私有
 #   PR/DR 角色互换) 是 venus 充电/USB-C 路径的移植, 与 star 的充电 IC
 #   (BQ2597X / 非 VENUS 的 QTI_BATTERY_CHARGER) 不是同一条路径, 也没有
