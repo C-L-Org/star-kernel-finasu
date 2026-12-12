@@ -9,7 +9,27 @@ ksud_install() {
   ui_print "- Installer by cvbyisme & LuNanzhi";
   KS="$AKHOME/ksud";
   if [ ! -f "$KS" ]; then
-    ui_print "! ksud not in package, skip";
+    # ---- 包内不带 ksud：清掉设备上的旧版本，避免管理器(新版)与旧 ksud 版本
+    # 不匹配后后台反复重试（实测：旧 v1.4.2 ksud + v1.5.0 管理器 → 空载 2.65W，
+    # 删掉/换成匹配版本后 1.32W）。删掉后由管理器首次启动时释放匹配版本，
+    # 内核侧 ksu-su-fallback 保证首次启动仍有 root shell。
+    ui_print " ";
+    ui_print "- No ksud in package: remove stale one on device";
+    REMOVED=0;
+    if mount 2>/dev/null | grep -qE " on /data type "; then
+      if [ -e /data/adb/ksud ] || [ -e /data/adb/ksu/bin/ksud ] || [ -L /data/adb/ksu/bin/ksud ]; then
+        rm -f /data/adb/ksud /data/adb/ksu/bin/ksud 2>/dev/null && REMOVED=1;
+      fi
+      if [ "$REMOVED" = "1" ]; then
+        ui_print "  - removed stale /data/adb/ksud";
+        ui_print "  - manager will install the matching ksud on first boot";
+      else
+        ui_print "  - no stale ksud on device";
+      fi
+    else
+      ui_print "! /data not mounted, stale ksud not removed";
+    fi
+    ui_print " ";
     return 0;
   fi
   chmod 755 "$KS" 2>/dev/null;
@@ -44,32 +64,7 @@ ksud_install() {
     ui_print "! /data/adb not writable";
   fi
 
-  # 总是再往 sdcard 放一份（兼作备份与兜底安装）
-  SD="";
-  for d in /data/media/0 /sdcard /external_sd /storage/emulated/0; do
-    if [ -d "$d/Download" ]; then
-      SD="$d";
-      break;
-    fi
-  done
-  if [ -n "$SD" ]; then
-    cp -f "$KS" "$SD/Download/ksud" 2>/dev/null && chmod 755 "$SD/Download/ksud" 2>/dev/null;
-    if [ "$OK" = "0" ]; then
-      ui_print "  - ksud -> $SD/Download/ksud";
-      printf "%s\n" \
-        "#!/system/bin/sh" \
-        "# run once after boot with root: su -c sh /sdcard/Download/ksud-install.sh" \
-        "SRC=/sdcard/Download/ksud" \
-        "[ -f \$SRC ] || exit 1" \
-        "mkdir -p /data/adb/ksu/bin" \
-        "cp -f \$SRC /data/adb/ksud && chmod 755 /data/adb/ksud && chown 0:0 /data/adb/ksud" \
-        "ln -sf /data/adb/ksud /data/adb/ksu/bin/ksud" \
-        "chmod 700 /data/adb/ksu /data/adb/ksu/bin" \
-        "echo done" > "$SD/Download/ksud-install.sh";
-      chmod 755 "$SD/Download/ksud-install.sh" 2>/dev/null;
-      ui_print "  - after boot: su -c sh /sdcard/Download/ksud-install.sh";
-    fi
-  fi
+  # 不再向共享存储复制 ksud 或生成安装脚本；正常安装由 AK3 直接写入 /data/adb。
   ui_print " ";
   return 0;
 }

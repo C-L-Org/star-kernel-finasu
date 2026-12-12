@@ -31,8 +31,8 @@
 
 | 内核侧 | 用哪个管理器 |
 |---|---|
-| FinaSU `v1.5.0`（现行主线，`ksu_ref` 默认） | FinaSU v1.5.0 及同签 APK（`FinaSU_v1.5.0_33174-release.apk`） |
-| FinaSU `v1.4.2` | 必须配 v1.4.2 时期及同签 APK |
+| FinaSU `v2.0.2`（现行主线，`ksu_ref` 默认；填 `latest` 则自动取最新稳定版） | 同版本 FinaSU 管理器 APK（`scripts/resolve-finasu.py` 从官方 release 资产里解析，内核 / 管理器 / ksud 三者版本自动一致） |
+| FinaSU `v1.5.0` / `v1.4.2` | 旧包必须配对应时期的同签 APK |
 
 **确认刷的是自编内核**：`uname -r` 形如 `5.4.302-Neko-CL-<日期>-<随机>`；若仍是原厂 `5.4.274-...`，说明 boot 没刷进去。
 > 注意：FinaSU 管理器首页显示的内核版本是**从 boot 分区镜像里读出来的**，不代表正在运行的内核。判定生效看 `uname -r` 或 `/proc/version`。
@@ -68,15 +68,15 @@ ccflags-y += -include $(srctree)/include/linux/ksu54_compat.h
 
 > `scripts/ksu54-compat.sh` / `ksu54-v121.sh` 是早期「逐文件打补丁」版本，现在只作排查与备用；主线已切到 `preflight.sh`。
 
-### 二、ksud 策略：默认不内嵌 + 内核侧 fallback 兜底
+### 二、ksud 策略：默认内嵌同版本 ksud + 内核侧 fallback 兜底
 **为什么可以不内嵌**：Android 16 的 app seccomp 拦掉了 `syscall(SYS_reboot, ...)`，ksud 只能先扫 `/proc/self/fd` 拿内核注入的 fd；而内核 sucompat 注入 fd 时重定向的目标固定是 `/data/adb/ksud`。所以只要 `/data/adb/ksud` 存在，root 就通。
 
 **现在的做法**：
-- `embed_ksud` 默认 **false** → 包内不带 ksud，体积从 ~30 MB 降到 ~24 MB
+- `embed_ksud` 默认 **true** → 从 FinaSU 官方 release 里取下与内核同版本的 `libksud.so` 打进 AK3（先按 release 的 sha256 校验，再确认是 ARM64 ELF），设备上的旧版会被覆盖。实测旧 ksud + 新管理器版本不匹配时空载 2.65W，匹配版本 1.32W
 - 内核侧 fallback（`scripts/ksu-su-fallback.sh`）：`/data/adb/ksud` 缺失时 `SH_PATH=/system/bin/sh` 直通，保证首次刷完也能拿到 root
-- 之后由 FinaSU v1.5.0 管理器自己动态部署新版 ksud（实测：把 `/data/adb/ksud` 与 `/system/bin/su` 全删掉重启，两者会自动重建，root 依然可用）
+- 不内嵌（`embed_ksud=false`，体积 ~24 MB）时，`scripts/ak3-ksud.sh` 会先删掉设备上的旧 ksud，由内核侧 fallback + 管理器首次启动释放匹配版本接手
 
-需要老式「AK3 内置 ksud」时，dispatch 时把 `embed_ksud` 勾成 true 即可（`scripts/ak3-ksud.sh` 会 append 到 `anykernel.sh`）：
+想回到不内嵌（AK3 内不带 ksud，薄包体）时，dispatch 时把 `embed_ksud` 取消勾选即可，包内仍会 append `scripts/ak3-ksud.sh` 里「清掉设备旧 ksud」的逻辑：
 
 | 认知 | 说明 |
 |---|---|
@@ -85,10 +85,10 @@ ccflags-y += -include $(srctree)/include/linux/ksu54_compat.h
 | App 内刷写**不执行** `update-binary` | FinaSU / KernelFlasher 直接用 magiskboot patch boot 分区，AK3 脚本只在 TWRP 下生效 |
 | 刷 boot 不会清 `/data/adb` | 所以 ksud 只需装一次，之后换内核包也不会丢 |
 
-### 三、SUSFS 集成与协议对齐（v2.3.0）
+### 三、SUSFS 集成与协议对齐（v2.4.0）
 本树**自带** SUSFS v2.1.0（源码在 `fs/susfs.c` 等，不从上游下载），`scripts/susfs-setup.sh` 负责把它接进 FinaSU 与 5.4 内核。
 
-FinaSU 的 ksud 要求内核 SUSFS 版本字符串**精确等于 `v2.3.0`**，否则判定 `unknown_protocol`，管理器 SUSFS 页只读、全功能不可用。v2.1.0 与 v2.3.0 的用户态协议完全兼容（23 个 `CMD_SUSFS_*` 编号逐一相同、`st_susfs_*` wire 结构布局一致，差异只在内核内部实现）。因此 `scripts/susfs-version.sh` 让内核如实汇报 `v2.3.0`，并顺手修掉 v2.1.0 的 `KSTAT_SPOOF_CTIME_TV_SEC (1 < 8)` 笔误（应为 `(1 << 8)`）。
+FinaSU v1.8.2+ 的 ksud 把版本字符串限定在审计集合里（`v2.3.0` / `v2.4.0`），不在集合内就判定 `unknown_protocol`，管理器 SUSFS 页只读、全功能不可用。本树已升级到 SUSFS 2.4.0 wire 协议，`scripts/susfs-version.sh` 让内核如实汇报 `v2.4.0`，并顺手修 `KSTAT_SPOOF_CTIME_TV_SEC (1 < 8)` 笔误（应为 `(1 << 8)`）。
 
 钩子后端采用 **Tracepoint**：FinaSU 的 `SUSFS Inline` 后端在 5.4 上会导致内核 panic（init exec 路径，连 recovery 也无法进入），已实机复现，故不采用。
 
@@ -163,7 +163,7 @@ FinaSU 的 ksud 要求内核 SUSFS 版本字符串**精确等于 `v2.3.0`**，�
 
 补丁由 `scripts/sched-tune.sh` 在 CI 克隆内核后应用，带幂等与 `git apply --check` 门禁；内核树漂移时显式失败，不静默跳过。**workflow 默认即省电形态**，无需额外勾选。
 
-> MGLRU 保持 venus `run29` 基线的样子：`CONFIG_LRU_GEN=y` 但不设 `CONFIG_LRU_GEN_ENABLED`（编译进来但默认不启用）。venus 上实测启用 MGLRU 会导致明显卡顿，故本仓不启用。
+> MGLRU：早期按 venus `run29` 基线不动（`CONFIG_LRU_GEN=y` 但 `LRU_GEN_ENABLED` 未设，等于没生效）。现在跟 venus PR #9 / #11 口径一致，由 `scripts/star-tune.sh` 在 `star_defconfig` 里打开 `CONFIG_LRU_GEN_ENABLED=y`，verify 模式对该行做硬门禁（`INIT_ON_ALLOC_DEFAULT_ON` / `DEBUG_LIST` 只打印状态、不改）。**该改动尚未在 star 实机验证**，卡顿/回收表现待观察。
 
 ---
 ## 构建
@@ -173,15 +173,20 @@ FinaSU 的 ksud 要求内核 SUSFS 版本字符串**精确等于 `v2.3.0`**，�
 ### Workflows
 | 文件 | 作用 |
 |---|---|
-| `build-susfs.yml` | **现行主线**：FinaSU + SUSFS + preflight v2 + 功耗调优（PELT）+ 不内嵌 ksud；带 `disable_preinit` / `disable_susfs` / `embed_ksud` 开关，发布 `star-test-<n>`，并可指定 `kernel_repo` / `kernel_ref` / `ksu_ref` |
+| `build-susfs.yml` | **现行主线**（已对齐 venus 仓 a206a3a）：先用 `resolve-finasu.py` 解析官方 FinaSU release（内核 / 管理器 / ksud 同版本）+ 调度补丁 + `star-tune.sh` + preflight v2 + uname 伪装 + SUSFS v2.4.0 对齐；默认 `ksu_ref=v2.0.2`、`embed_ksud=true`、`disable_preinit=true`，发布 `star-test-<n>`，仍保留 `kernel_release` / `build_timestamp` 定制输入 |
 
 ### Scripts
 | 文件 | 作用 |
 |---|---|
 | `scripts/preflight.sh` | **现行** 5.4 兼容层施工（头文件壳、`-include` 注入、桩函数对象迁移、avc 限流、前置校验） |
 | `scripts/ksu54-compat.h` | 兼容头本体（被 `-include` 全局注入） |
-| `scripts/susfs-setup.sh` | SUSFS 5.4 移植（接进 FinaSU 与内核树，含 v1.5.0 的 `latest_granting` / `ksu54_policy_generation` 适配） |
-| `scripts/susfs-version.sh` | SUSFS 版本对齐（v2.1.0 内核如实汇报 v2.3.0 协议，修 ctime 笔误） |
+| `scripts/susfs-setup.sh` | SUSFS 5.4 移植（接进 FinaSU 与内核树，含 `latest_granting` / `ksu54_policy_generation` / `security_context_to_sid_live` 等适配） |
+| `scripts/susfs-version.sh` | SUSFS 版本对齐（内核如实汇报 v2.4.0 协议，修 ctime 笔误） |
+| `scripts/susfs-uname-proc.sh` | 让 `spoof_uname` 同时覆盖 `/proc/version` 与 `/proc/sys/kernel/{osrelease,version}` |
+| `scripts/resolve-finasu.py` | 从 FinaSU 官方 release 解析 tag / 管理器 APK URL / sha256，写入 `GITHUB_ENV` |
+| `scripts/patch_fsu_inline_sucompat.py` | Inline 后端 sucompat 修补（basename 匹配 + 内核侧 fd 注入）；star 走 Tracepoint，按门禁自动跳过 |
+| `scripts/star-tune.sh` | star 侧构建时修补入口：应用 `scripts/star-patches/*`（SUSFS/exec 三条）+ 在 `star_defconfig` 开 MGLRU；含 verify 门禁 |
+| `scripts/star-patches/` | `v02-susfs-proc-ppos` / `v03-exec-fd-leak` / `v04-sus-path-no-tif`（venus 的 `v01-ucsi-glink` 属 venus 充电路径，star 不采用） |
 | `scripts/power-tune.sh` | 默认 governor 改 `schedutil`（含 verify 模式） |
 | `scripts/sched-tune.sh` | 应用 `scripts/sched-patches/*.patch`（幂等 + `git apply --check`） |
 | `scripts/sched-patches/` | `pelt-force` / `s1-input-boost-off` / `s2-io-is-busy-off` 三个补丁 |
@@ -267,6 +272,7 @@ su -c 'sh /sdcard/Download/star-selftest.sh'
 | AnyKernel `device.name1` | `venus` | `star` |
 | 产物 / release 前缀 | `venus-FinaSU-…` / `venus-test-<n>` | `star-FinaSU-…` / `star-test-<n>` |
 | 自检脚本 | `venus-selftest.sh` | `star-selftest.sh` |
+| 构建时修补入口 | `scripts/venus-tune.sh` | `scripts/star-tune.sh`（不含 v01 ucsi_glink） |
 
 `star_defconfig` 与 `venus_defconfig` 的差异只有 5 行：
 

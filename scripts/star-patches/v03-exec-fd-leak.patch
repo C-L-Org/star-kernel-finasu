@@ -1,0 +1,33 @@
+diff --git a/fs/exec.c b/fs/exec.c
+index c0dab48..3137348 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1956,6 +1956,7 @@ static int do_execveat_common(int fd, struct filename *filename,
+ {
+ #ifdef CONFIG_KSU_SUSFS
+ 	bool is_su_session = false;
++	int sucompat_orig_fd = fd;
+ #endif
+ #ifndef KSU_NO_PREINIT
+ 	int preinit_fd = 0;
+@@ -2001,6 +2002,20 @@ orig_flow:
+ 			if (ksu54_rc)
+ 				pr_warn_ratelimited("ksu54: post_execveat_sucompat rc=%d\n", ksu54_rc);
+ 		}
++
++		/*
++		 * fd leak fix: sucompat may have replaced @fd with a private
++		 * kernel-opened ksud fd (O_CLOEXEC).  A successful exec replaces
++		 * the process image and CLOEXEC closes it, but when the exec
++		 * failed we still own that installed fd -- close it here so a
++		 * repeatedly failing `su` cannot exhaust RLIMIT_NOFILE.
++		 * ksys_close() releases both the fd table slot and the struct
++		 * file; put_unused_fd() would only clear the slot.
++		 */
++		if (is_su_session && fd != sucompat_orig_fd && fd >= 0) {
++			ksys_close(fd);
++			fd = sucompat_orig_fd;
++		}
+ #endif
+ #ifndef KSU_NO_PREINIT
+ 		if (preinit_fd > 0) {
