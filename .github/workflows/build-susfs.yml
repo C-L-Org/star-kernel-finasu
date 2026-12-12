@@ -65,6 +65,9 @@ jobs:
     permissions:
       contents: write
       actions: read
+    env:
+      STAR_MGLRU: ${{ inputs.mglru }}
+      STAR_SUSFS_PATCHES: ${{ inputs.star_patches }}
     steps:
       - name: Checkout this CI repo
         uses: actions/checkout@v4
@@ -93,9 +96,6 @@ jobs:
       # 不适用于 star）+ MGLRU 配置（改 star_defconfig）。
       # 两个 A/B 开关：STAR_MGLRU / STAR_SUSFS_PATCHES（false = 跳过对应项）。
       - name: "star tune (susfs/exec patches + MGLRU in star_defconfig)"
-        env:
-          STAR_MGLRU: ${{ inputs.mglru }}
-          STAR_SUSFS_PATCHES: ${{ inputs.star_patches }}
         run: |
           bash ci/scripts/star-tune.sh "$PWD/kernel"
 
